@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from "react"
+import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react"
 import { Link, Navigate, useLocation, useNavigate } from "react-router"
 import {
   ArrowLeft,
@@ -115,6 +115,130 @@ function ErrorNote({ msg }: { msg: string }) {
   )
 }
 
+declare global {
+  interface Window {
+    google?: {
+      accounts?: {
+        oauth2?: {
+          initTokenClient: (config: {
+            client_id: string
+            scope: string
+            callback: (resp: {
+              access_token?: string
+              error?: string
+              error_description?: string
+            }) => void
+            error_callback?: (err: { type?: string; message?: string }) => void
+          }) => {
+            requestAccessToken: (overrideConfig?: { prompt?: string }) => void
+          }
+        }
+      }
+    }
+  }
+}
+
+function useGoogleOAuth(
+  onAuthenticated: (role: string) => void,
+  setBusy: (b: boolean) => void,
+) {
+  const { googleClientId, refreshAuthConfig, loginWithGoogle } = useApp()
+  const [googleErr, setGoogleErr] = useState("")
+
+  useEffect(() => {
+    if (!googleClientId) {
+      refreshAuthConfig()
+    }
+  }, [googleClientId, refreshAuthConfig])
+
+  useEffect(() => {
+    if (window.google?.accounts?.oauth2) {
+      return
+    }
+    const existing = document.querySelector(
+      'script[src="https://accounts.google.com/gsi/client"]',
+    )
+    if (!existing) {
+      const script = document.createElement("script")
+      script.src = "https://accounts.google.com/gsi/client"
+      script.async = true
+      script.defer = true
+      document.head.appendChild(script)
+    }
+  }, [])
+
+  const startGoogleLogin = useCallback(async () => {
+    setGoogleErr("")
+    let clientId = googleClientId
+    if (!clientId) {
+      clientId = await refreshAuthConfig()
+    }
+    if (!clientId) {
+      setGoogleErr(
+        "Google OAuth is not configured on the backend (GOOGLE_CLIENT_ID is empty in backend/.env).",
+      )
+      return
+    }
+    const oauth2 = window.google?.accounts?.oauth2
+    if (!oauth2) {
+      setGoogleErr(
+        "Google Sign-In SDK has not loaded yet or is blocked by your browser/network. Please wait a moment and try again.",
+      )
+      return
+    }
+
+    setBusy(true)
+    try {
+      const tokenClient = oauth2.initTokenClient({
+        client_id: clientId,
+        scope: "openid email profile",
+        callback: async (tokenResponse) => {
+          if (tokenResponse?.error || !tokenResponse?.access_token) {
+            setGoogleErr(
+              tokenResponse?.error_description ||
+                tokenResponse?.error ||
+                "Google authentication did not return an access token.",
+            )
+            setBusy(false)
+            return
+          }
+          try {
+            const u = await loginWithGoogle({
+              access_token: tokenResponse.access_token,
+            })
+            onAuthenticated(u.role)
+          } catch (e) {
+            setGoogleErr(
+              (e as Error).message || "Google authentication failed.",
+            )
+            setBusy(false)
+          }
+        },
+        error_callback: (oauthErr) => {
+          if (oauthErr?.type === "popup_closed") {
+            setGoogleErr("Google sign-in popup was closed before completing.")
+          } else if (oauthErr?.type === "popup_failed_to_open") {
+            setGoogleErr(
+              "Your browser blocked the Google sign-in popup. Please allow popups for this site and try again.",
+            )
+          } else {
+            setGoogleErr(
+              oauthErr?.message || "Could not open Google sign-in popup.",
+            )
+          }
+          setBusy(false)
+        },
+      })
+      tokenClient.requestAccessToken({ prompt: "select_account" })
+    } catch (e) {
+      setGoogleErr((e as Error).message || "Failed to start Google sign-in.")
+      setBusy(false)
+    }
+  }, [googleClientId, refreshAuthConfig, loginWithGoogle, onAuthenticated, setBusy])
+
+  return { startGoogleLogin, googleErr, setGoogleErr }
+}
+
 function GoogleButton({
   busy,
   onClick,
@@ -192,7 +316,7 @@ function useAfterAuth() {
 }
 
 export function Login() {
-  const { user, login, loginWithGoogle, resendVerification, verifyOtp } = useApp()
+  const { user, login, resendVerification, verifyOtp } = useApp()
   const after = useAfterAuth()
   const [email, setEmail] = useState("")
   const [password, setPassword] = useState("")
@@ -203,6 +327,7 @@ export function Login() {
   const [resendBusy, setResendBusy] = useState(false)
   const [resendMsg, setResendMsg] = useState("")
   const [cooldown, setCooldown] = useState(0)
+  const { startGoogleLogin, googleErr, setGoogleErr } = useGoogleOAuth(after, setBusy)
 
   useEffect(() => {
     if (cooldown <= 0) return
@@ -264,9 +389,26 @@ export function Login() {
         </>
       }
     >
-      <GoogleButton busy={busy} onClick={() => run(loginWithGoogle)} />
+      <GoogleButton
+        busy={busy}
+        onClick={() => {
+          setErr("")
+          startGoogleLogin()
+        }}
+      />
+      {googleErr && (
+        <div className="mt-3">
+          <ErrorNote msg={googleErr} />
+        </div>
+      )}
       <Divider />
-      <form onSubmit={submit} className="space-y-5">
+      <form
+        onSubmit={(e) => {
+          setGoogleErr("")
+          submit(e)
+        }}
+        className="space-y-5"
+      >
         <div>
           <Label htmlFor="email">Email</Label>
           <input
@@ -375,7 +517,7 @@ export function Login() {
 }
 
 export function Signup() {
-  const { user, signup, loginWithGoogle, resendVerification, verifyOtp } = useApp()
+  const { user, signup, resendVerification, verifyOtp } = useApp()
   const after = useAfterAuth()
   const [f, setF] = useState({ name: "", email: "", password: "", confirm: "" })
   const [agree, setAgree] = useState(false)
@@ -388,6 +530,7 @@ export function Signup() {
   const [resendBusy, setResendBusy] = useState(false)
   const [resendMsg, setResendMsg] = useState("")
   const [cooldown, setCooldown] = useState(0)
+  const { startGoogleLogin, googleErr, setGoogleErr } = useGoogleOAuth(after, setBusy)
 
   useEffect(() => {
     if (cooldown <= 0) return
@@ -402,18 +545,6 @@ export function Signup() {
     /[A-Z]/.test(f.password) || /[^a-zA-Z0-9]/.test(f.password),
     /\d/.test(f.password),
   ].filter(Boolean).length
-
-  const run = async (fn: () => Promise<{ role: string }>) => {
-    setErr("")
-    setBusy(true)
-    try {
-      const u = await fn()
-      after(u.role)
-    } catch (e) {
-      setErr((e as Error).message)
-      setBusy(false)
-    }
-  }
 
   const submit = (e: FormEvent) => {
     e.preventDefault()
@@ -590,9 +721,27 @@ export function Signup() {
         </>
       }
     >
-      <GoogleButton busy={busy} onClick={() => run(loginWithGoogle)} />
+      <GoogleButton
+        busy={busy}
+        onClick={() => {
+          setErr("")
+          startGoogleLogin()
+        }}
+      />
+      {googleErr && (
+        <div className="mt-3">
+          <ErrorNote msg={googleErr} />
+        </div>
+      )}
       <Divider />
-      <form onSubmit={submit} className="space-y-5" noValidate>
+      <form
+        onSubmit={(e) => {
+          setGoogleErr("")
+          submit(e)
+        }}
+        className="space-y-5"
+        noValidate
+      >
         <div>
           <Label htmlFor="name">Full name</Label>
           <input

@@ -938,12 +938,11 @@ interface Ctx {
   verifyEmail: (token: string) => Promise<User>
   verifyOtp: (email: string, otp: string) => Promise<User>
   resendVerification: (email: string) => Promise<{ status: string; message: string }>
-  loginWithGoogle: (payload?: {
+  loginWithGoogle: (payload: {
     credential?: string
-    email?: string
-    full_name?: string
-    picture?: string
+    access_token?: string
   }) => Promise<User>
+  refreshAuthConfig: () => Promise<string>
   logout: () => void
   data: UserData | null
   update: (fn: (d: UserData) => UserData) => void
@@ -1019,13 +1018,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [backendSkills, customSkills])
 
   const fetchPublicConfigAndSkills = useCallback(async () => {
+    let clientId = (import.meta as any).env?.VITE_GOOGLE_CLIENT_ID || ""
     try {
       const [cfg, sks] = await Promise.allSettled([
         api.getAuthConfig(),
         api.getSkills({ limit: 500 }),
       ])
       if (cfg.status === "fulfilled" && cfg.value?.google_client_id) {
-        setGoogleClientId(cfg.value.google_client_id)
+        clientId = cfg.value.google_client_id
+        setGoogleClientId(clientId)
       }
       if (sks.status === "fulfilled" && Array.isArray(sks.value)) {
         setBackendSkills(sks.value)
@@ -1033,7 +1034,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
     } catch {
       // ignore if offline
     }
+    return clientId
   }, [])
+
+  const refreshAuthConfig = useCallback(async () => {
+    try {
+      const cfg = await api.getAuthConfig()
+      if (cfg?.google_client_id) {
+        setGoogleClientId(cfg.google_client_id)
+        return cfg.google_client_id
+      }
+    } catch {
+      // ignore if unreachable
+    }
+    return googleClientId
+  }, [googleClientId])
 
   useEffect(() => {
     fetchPublicConfigAndSkills()
@@ -1350,47 +1365,28 @@ export function AppProvider({ children }: { children: ReactNode }) {
   )
 
   const loginWithGoogle = useCallback(
-    async (payload?: {
+    async (payload: {
       credential?: string
-      email?: string
-      full_name?: string
-      picture?: string
+      access_token?: string
     }) => {
-      const reqPayload = payload ?? {
-        email: "candidate@gmail.com",
-        full_name: "Google Candidate",
+      if (!payload?.credential && !payload?.access_token) {
+        throw new Error(
+          "Google authentication did not return a valid credential or access token.",
+        )
       }
-      try {
-        const res = await api.googleLogin(reqPayload)
-        setToken(res.access_token)
-        const backendUser: StoredUser = {
-          id: res.user_id,
-          name: res.full_name || res.email.split("@")[0],
-          email: res.email,
-          password: "",
-          role: res.role === "admin" ? "admin" : "user",
-          provider: "google",
-          picture: res.picture,
-          createdAt: Date.now(),
-        }
-        return await startSession(backendUser)
-      } catch {
-        const email = reqPayload.email || "candidate@gmail.com"
-        let found = allUsers().find((u) => u.email === email)
-        if (!found) {
-          found = {
-            id: uid(),
-            name: reqPayload.full_name || "Google Candidate",
-            email,
-            password: uid(),
-            role: "user",
-            provider: "google",
-            createdAt: Date.now(),
-          }
-          write(USERS_KEY, [...read<StoredUser[]>(USERS_KEY, []), found])
-        }
-        return await startSession(found)
+      const res = await api.googleLogin(payload)
+      setToken(res.access_token)
+      const backendUser: StoredUser = {
+        id: res.user_id,
+        name: res.full_name || res.email.split("@")[0],
+        email: res.email,
+        password: "",
+        role: res.role === "admin" ? "admin" : "user",
+        provider: "google",
+        picture: res.picture,
+        createdAt: Date.now(),
       }
+      return await startSession(backendUser)
     },
     [startSession],
   )
@@ -1521,6 +1517,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       adminMetrics,
       refreshAdminMetrics,
       googleClientId,
+      refreshAuthConfig,
       verifyEmail,
       verifyOtp,
       resendVerification,
@@ -1544,6 +1541,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       adminMetrics,
       refreshAdminMetrics,
       googleClientId,
+      refreshAuthConfig,
       verifyEmail,
       verifyOtp,
       resendVerification,

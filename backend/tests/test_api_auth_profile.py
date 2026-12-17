@@ -181,6 +181,92 @@ def test_google_login_auto_provisioning(test_client):
     assert prof_resp.status_code == 200
     assert prof_resp.json()["user_id"] == data["user_id"]
 
+
+def test_google_login_with_verified_access_token(test_client, monkeypatch):
+    from app.config import settings
+
+    class MockResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    monkeypatch.setattr(settings, "GOOGLE_CLIENT_ID", "test-client-id.apps.googleusercontent.com")
+
+    def fake_httpx_get(url, **kwargs):
+        if "tokeninfo" in url:
+            assert kwargs.get("params") == {"access_token": "real-oauth-access-token"}
+            return MockResp(200, {
+                "aud": "test-client-id.apps.googleusercontent.com",
+                "azp": "test-client-id.apps.googleusercontent.com",
+                "sub": "google-sub-12345",
+                "email": "real.student@gmail.com",
+                "expires_in": "3599",
+            })
+        if "userinfo" in url:
+            assert kwargs.get("headers") == {"Authorization": "Bearer real-oauth-access-token"}
+            return MockResp(200, {
+                "sub": "google-sub-12345",
+                "email": "real.student@gmail.com",
+                "email_verified": True,
+                "name": "Real Student",
+                "picture": "https://lh3.googleusercontent.com/a/real-avatar",
+            })
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr("app.api.auth.httpx.get", fake_httpx_get)
+
+    resp = test_client.post("/api/auth/google", json={"access_token": "real-oauth-access-token"})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["email"] == "real.student@gmail.com"
+    assert data["full_name"] == "Real Student"
+    assert data["picture"] == "https://lh3.googleusercontent.com/a/real-avatar"
+    assert data["is_verified"] is True
+
+    # Audience mismatch must fail with 400
+    monkeypatch.setattr(settings, "GOOGLE_CLIENT_ID", "different-client-id.apps.googleusercontent.com")
+    bad_resp = test_client.post("/api/auth/google", json={"access_token": "real-oauth-access-token"})
+    assert bad_resp.status_code == 400
+    assert "Client ID" in bad_resp.json()["detail"]
+
+
+def test_google_login_with_verified_id_token(test_client, monkeypatch):
+    from app.config import settings
+
+    class MockResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    monkeypatch.setattr(settings, "GOOGLE_CLIENT_ID", "test-client-id.apps.googleusercontent.com")
+
+    def fake_httpx_get(url, **kwargs):
+        assert "tokeninfo" in url
+        assert kwargs.get("params") == {"id_token": "real-google-id-token"}
+        return MockResp(200, {
+            "aud": "test-client-id.apps.googleusercontent.com",
+            "sub": "google-sub-99999",
+            "email": "idtoken.user@gmail.com",
+            "email_verified": "true",
+            "name": "ID Token User",
+            "picture": "https://lh3.googleusercontent.com/a/idtoken-avatar",
+        })
+
+    monkeypatch.setattr("app.api.auth.httpx.get", fake_httpx_get)
+
+    resp = test_client.post("/api/auth/google", json={"credential": "real-google-id-token"})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["email"] == "idtoken.user@gmail.com"
+    assert data["full_name"] == "ID Token User"
+    assert data["is_verified"] is True
+
 def test_email_verification_flow(test_client):
     # 1. Register a new non-demo user
     reg_payload = {

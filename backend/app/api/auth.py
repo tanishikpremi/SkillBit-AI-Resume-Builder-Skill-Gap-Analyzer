@@ -75,7 +75,8 @@ def google_login(payload: GoogleAuthRequest, background_tasks: BackgroundTasks, 
         # Verify ID token with Google's public tokeninfo endpoint
         try:
             resp = httpx.get(
-                f"https://oauth2.googleapis.com/tokeninfo?id_token={payload.credential}",
+                "https://oauth2.googleapis.com/tokeninfo",
+                params={"id_token": payload.credential},
                 timeout=10.0
             )
             if resp.status_code == 200:
@@ -84,6 +85,11 @@ def google_login(payload: GoogleAuthRequest, background_tasks: BackgroundTasks, 
                     raise HTTPException(
                         status_code=status.HTTP_400_BAD_REQUEST,
                         detail="Google token audience does not match configured Client ID"
+                    )
+                if str(google_data.get("email_verified", "true")).lower() == "false":
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Google account email is not verified"
                     )
                 email = google_data.get("email")
                 full_name = google_data.get("name") or (email.split("@")[0] if email else "Google User")
@@ -101,6 +107,56 @@ def google_login(payload: GoogleAuthRequest, background_tasks: BackgroundTasks, 
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=f"Google authentication service error: {str(exc)}"
             )
+    elif payload.access_token:
+        # Verify OAuth2 access token from Google Identity Services token client
+        try:
+            token_resp = httpx.get(
+                "https://oauth2.googleapis.com/tokeninfo",
+                params={"access_token": payload.access_token},
+                timeout=10.0
+            )
+            if token_resp.status_code != 200:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid or expired Google access token"
+                )
+            token_info = token_resp.json()
+            if settings.GOOGLE_CLIENT_ID:
+                token_aud = token_info.get("aud") or ""
+                token_azp = token_info.get("azp") or ""
+                if settings.GOOGLE_CLIENT_ID not in (token_aud, token_azp):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Google access token does not match configured Client ID"
+                    )
+
+            info_resp = httpx.get(
+                "https://www.googleapis.com/oauth2/v3/userinfo",
+                headers={"Authorization": f"Bearer {payload.access_token}"},
+                timeout=10.0
+            )
+            if info_resp.status_code != 200:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Could not fetch Google user profile"
+                )
+            google_data = info_resp.json()
+            if google_data.get("email_verified") is False:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Google account email is not verified"
+                )
+            email = google_data.get("email") or token_info.get("email")
+            full_name = google_data.get("name") or (email.split("@")[0] if email else "Google User")
+            google_id = google_data.get("sub") or token_info.get("sub")
+            picture = google_data.get("picture")
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Google authentication service error: {str(exc)}"
+            )
     elif payload.email:
         # Development / demo Google sign-in fallback
         email = payload.email.lower()
@@ -110,7 +166,7 @@ def google_login(payload: GoogleAuthRequest, background_tasks: BackgroundTasks, 
     else:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Google ID token or user email is required"
+            detail="Google credential, access token, or user email is required"
         )
 
     if not email:
@@ -122,9 +178,11 @@ def google_login(payload: GoogleAuthRequest, background_tasks: BackgroundTasks, 
     ).first()
 
     if user:
-        if not user.google_id and google_id:
+        if google_id and (not user.google_id or user.google_id.startswith("demo-google-")):
             user.google_id = google_id
-        if picture and not user.picture:
+        if full_name and not user.full_name:
+            user.full_name = full_name
+        if picture and (not user.picture or user.picture.startswith("https://api.dicebear.com/")):
             user.picture = picture
         if not user.is_verified:
             user.is_verified = True
